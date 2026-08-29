@@ -1,0 +1,16 @@
+V6 构建策略（重要）
+
+这版不再删除、重建或猜测 SpotPear MAX35 的硬件 sdkconfig。
+
+流程：
+1. 下载 SpotPear 官方小智源码包。
+2. 找到 MAX35 自带的 main/boards/.../config.json。
+3. 选择非 4G、GC0308 后摄版本。
+4. 完整保留厂家 sdkconfig_append 中的 LCD / Touch / Audio / Camera / DVP 配置。
+5. 只覆盖产品 UI 相关配置：关闭微信风格、启用默认显示风格。
+6. 如果厂家板级源码实际使用 esp_video DVP 类型，仅补齐 DVP video-device enable 开关，不改任何 GPIO/时序/传感器参数。
+7. 覆盖 STELLAR MAX35 UI 和拍照触摸确认逻辑。
+8. 使用厂家源码自己的 scripts/build.py <board> 编译，而不是直接 idf.py set-target/build。
+
+这与 xingyu-rlcd / STELLAR 旧项目的稳定原则一致：
+“硬件 preset 由对应 board 自己负责，产品仓库只做 overlay。”

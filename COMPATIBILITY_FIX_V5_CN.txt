@@ -1,0 +1,18 @@
+V5 兼容修复说明
+
+本版针对 SpotPear MAX35 厂家 xiaozhi-esp32 分支的真实 C++ API 调整：
+
+1. 不再 override SetupUI()。
+   厂家分支的 SpiLcdDisplay 没有可覆盖的 SetupUI() 虚函数。
+   产品 UI 改为从已确认存在的 UpdateStatusBar()/SetChatMessage() 虚函数懒加载。
+
+2. 不再 override ClearChatMessages()。
+   厂家分支没有这个虚函数。
+
+3. 不再调用 LcdDisplay::SetupUI()。
+   LCD/LVGL 初始化完全由 SpotPear 原厂代码负责，STELLAR MAX35 只在 LVGL active screen
+   已存在后挂载 Home / Chat / Camera 三个产品页面。
+
+4. Actions 新增 Inspect vendor display API。
+   如果厂家 fork 还有其他 API 差异，日志会直接打印真实 display 头文件中的相关声明，
+   不再依靠猜测。
