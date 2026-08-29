@@ -1,0 +1,192 @@
+name: Build MAX35 STELLAR Consumer V1
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'overlay/**'
+      - 'scripts/**'
+      - '.github/workflows/build-max35.yml'
+      - 'VERSION'
+
+permissions:
+  contents: read
+
+env:
+  SPOTPEAR_DRIVE_ID: 1WIrLLpS7OxHll7KD5v6kePZM50hAtzlf
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    container:
+      image: espressif/idf:v5.5.5
+
+    steps:
+      - name: Checkout product overlay
+        uses: actions/checkout@v5
+        with:
+          path: product
+
+      - name: Prepare ESP-IDF 5.5.5 environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          echo "IDF_PATH=$IDF_PATH"
+          idf.py --version
+
+          # SpotPear's esp-video DVP Kconfig depends on SOC_LCDCAM_CAM_SUPPORTED.
+          # The original v5.5 tag did not expose this ESP32-S3 capability, while
+          # later 5.5.x releases do. Fail here with a precise message rather than
+          # silently dropping CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE.
+          SOC_CAPS="$IDF_PATH/components/soc/esp32s3/include/soc/soc_caps.h"
+          grep -qE '^#define[[:space:]]+SOC_LCDCAM_CAM_SUPPORTED[[:space:]]+\(?1\)?' "$SOC_CAPS" || {
+            echo "ERROR: This ESP-IDF does not expose SOC_LCDCAM_CAM_SUPPORTED for ESP32-S3."
+            echo "The MAX35 GC0308 DVP stack requires a later ESP-IDF 5.5.x release."
+            exit 1
+          }
+          echo "[OK] ESP32-S3 SOC_LCDCAM_CAM_SUPPORTED is available"
+
+          python -m pip install --disable-pip-version-check --no-cache-dir --upgrade gdown
+
+      - name: Download SpotPear Xiaozhi source
+        shell: bash
+        env:
+          CUSTOM_SOURCE_URL: ${{ secrets.XIAOZHI_SOURCE_URL }}
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          rm -rf work/vendor work/xiaozhi
+          mkdir -p work/vendor
+
+          if [ -n "${CUSTOM_SOURCE_URL:-}" ]; then
+            curl -L --fail --retry 3 --retry-delay 2 "$CUSTOM_SOURCE_URL" -o /tmp/xiaozhi-source.zip
+          else
+            python -m gdown "${SPOTPEAR_DRIVE_ID}" -O /tmp/xiaozhi-source.zip
+          fi
+
+          python - <<'PY'
+          from pathlib import Path
+          import zipfile
+          p = Path('/tmp/xiaozhi-source.zip')
+          if not p.exists() or p.stat().st_size < 10000:
+              raise SystemExit('SpotPear source package download failed or is too small')
+          if not zipfile.is_zipfile(p):
+              raise SystemExit('SpotPear source package is not a valid ZIP')
+          print('ZIP validation: OK')
+          PY
+
+          unzip -q /tmp/xiaozhi-source.zip -d work/vendor
+          SOURCE_ROOT="$(python product/scripts/find_source_root.py work/vendor)"
+          echo "Detected source root: $SOURCE_ROOT"
+          mkdir -p work/xiaozhi
+          cp -a "$SOURCE_ROOT/." work/xiaozhi/
+
+      - name: Generate SpotPear MAX35 final defaults
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          python product/scripts/configure_max35.py work/xiaozhi
+          echo "Board: $(cat work/xiaozhi/.stellar_max35_board_type)"
+          echo "Target: $(cat work/xiaozhi/.stellar_max35_target)"
+          echo "===== final target defaults ====="
+          grep -E 'SPOTPEAR|GC0308|DVP|ESP_VIDEO|WECHAT|CAMERA' work/xiaozhi/sdkconfig.defaults.esp32s3 || true
+
+      - name: Apply STELLAR MAX35 product UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          export MAX35_BOARD_DIR="$(cat work/xiaozhi/.stellar_max35_board_type)"
+          python product/scripts/apply_mods.py work/xiaozhi
+
+      - name: Verify source patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          python product/scripts/preflight.py work/xiaozhi
+
+      - name: Configure with untouched SpotPear Kconfig
+        shell: bash
+        working-directory: work/xiaozhi
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          TARGET="$(cat .stellar_max35_target)"
+
+          # SpotPear's official guide uses set-target -> menuconfig -> build.
+          # configure_max35.py has materialized the menuconfig choices into
+          # sdkconfig.defaults.esp32s3. Vendor Kconfig files are never patched.
+          rm -rf build
+          rm -f sdkconfig sdkconfig.old
+          idf.py set-target "$TARGET"
+          idf.py reconfigure
+          python ../../product/scripts/verify_generated_sdkconfig.py .
+
+      - name: Dump MAX35 config diagnostics on failure
+        if: failure()
+        shell: bash
+        working-directory: work/xiaozhi
+        run: |
+          echo "===== target defaults ====="
+          grep -nE 'SPOTPEAR|GC0308|DVP|ESP_VIDEO|CAM_CTRL|WECHAT' sdkconfig.defaults.esp32s3 || true
+          echo "===== generated sdkconfig ====="
+          grep -nE 'SPOTPEAR|GC0308|DVP|ESP_VIDEO|CAM_CTRL|WECHAT' sdkconfig || true
+          echo "===== MAX35 Kconfig block (read-only diagnostic) ====="
+          python ../../product/scripts/print_max35_kconfig_block.py main/Kconfig.projbuild || true
+
+      - name: Build firmware
+        shell: bash
+        working-directory: work/xiaozhi
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          idf.py build
+
+      - name: Package flashable BIN
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh"
+          VERSION="$(cat product/VERSION | tr -d '\r\n')"
+          mkdir -p product/dist/components
+
+          if [ -f work/xiaozhi/build/merged-binary.bin ]; then
+            cp -f work/xiaozhi/build/merged-binary.bin \
+              "product/dist/MAX35_STELLAR_${VERSION}_merged.bin"
+          else
+            python product/scripts/package_firmware.py \
+              work/xiaozhi/build \
+              "product/dist/MAX35_STELLAR_${VERSION}_merged.bin"
+          fi
+
+          find work/xiaozhi/build -maxdepth 1 -type f -name '*.bin' \
+            -exec cp -f {} product/dist/components/ \;
+          [ ! -f work/xiaozhi/build/bootloader/bootloader.bin ] || \
+            cp -f work/xiaozhi/build/bootloader/bootloader.bin product/dist/components/
+          [ ! -f work/xiaozhi/build/partition_table/partition-table.bin ] || \
+            cp -f work/xiaozhi/build/partition_table/partition-table.bin product/dist/components/
+          [ ! -f work/xiaozhi/build/ota_data_initial.bin ] || \
+            cp -f work/xiaozhi/build/ota_data_initial.bin product/dist/components/
+
+          (cd product/dist && sha256sum *.bin components/*.bin > SHA256SUMS.txt)
+          {
+            echo "product_version=$VERSION"
+            echo "source=SpotPear xiaozhi-esp32-3.1.0 vendor package"
+            echo "board=$(cat work/xiaozhi/.stellar_max35_board_type)"
+            echo "target=$(cat work/xiaozhi/.stellar_max35_target)"
+            echo "build_method=official idf.py set-target + generated menuconfig preset + idf.py build"
+            echo "build_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > product/dist/BUILD_INFO.txt
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MAX35-STELLAR-Consumer-Firmware
+          path: product/dist/
+          if-no-files-found: error
+          retention-days: 30
